@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,17 +16,18 @@ import (
 )
 
 const (
-	tunnelName = "paw-us"
-	fullCIDR   = "0.0.0.0/0"
-	splitCIDR  = "10.100.0.0/24"
-	pipeName   = `\\.\pipe\HetriVPN`
-	svcName    = "HetriVPNManager"
+	usTunnel  = "paw-us"
+	amsTunnel = "paw-ams"
+	fullCIDR  = "0.0.0.0/0"
+	splitCIDR = "10.100.0.0/24"
+	pipeName  = `\\.\pipe\HetriVPN`
+	svcName   = "HetriVPNManager"
 	// Our own service name. The embedded engine passes its internal
 	// "WireGuardTunnel$..." name to the SCM dispatcher, but Windows ignores
 	// that string for own-process services, so the registered name is ours.
-	tunnelSvcName = "HetriVPNTunnel$" + tunnelName
+	tunnelPrefix = "HetriVPNTunnel$"
 	// Name used by older installs and the official client; cleaned up on connect.
-	legacyTunnelSvcName = "WireGuardTunnel$" + tunnelName
+	legacyPrefix = "WireGuardTunnel$"
 	// Windows FILETIME epoch (1601) to Unix epoch offset, in 100ns units.
 	filetimeToUnix = 116444736000000000
 )
@@ -38,7 +40,7 @@ func machineConfDir() string {
 	return filepath.Join(pd, "HetriVPN")
 }
 
-func machineConfPath() string {
+func machineConfPath(tunnelName string) string {
 	return filepath.Join(machineConfDir(), tunnelName+".conf")
 }
 
@@ -57,26 +59,38 @@ type TunnelStatus struct {
 	Error            string `json:"error,omitempty"`
 }
 
-func tunnelIsUp() bool {
+func tunnelIsUp(tunnelName string) bool {
 	m, err := mgr.Connect()
 	if err != nil {
 		return false
 	}
 	defer m.Disconnect()
-	s, err := m.OpenService(tunnelSvcName)
+	s, err := m.OpenService(tunnelPrefix + tunnelName)
 	if err != nil {
 		return false
 	}
 	defer s.Close()
 	st, err := s.Query()
-	return err == nil && st.State == svc.Running
+	return err == nil && st.State != svc.Stopped
 }
 
 // tunnelConnect registers (if needed) and starts the tunnel service, which
 // is this same binary running the embedded engine via /tunnelservice.
-func tunnelConnect() string {
-	if _, err := os.Stat(machineConfPath()); err != nil {
-		return "No tunnel config at " + machineConfPath()
+func tunnelConnect(tunnelName string) string {
+	if _, err := os.Stat(machineConfPath(tunnelName)); err != nil {
+		return "No tunnel config at " + machineConfPath(tunnelName)
+	}
+	other := usTunnel
+	if tunnelName == usTunnel {
+		other = amsTunnel
+	}
+	if tunnelIsUp(other) || tunnelStatus(other).Connected {
+		return "Disconnect the other server before connecting."
+	}
+	// A failed startup or an upgrade can leave a stopped automatic service.
+	// Remove it so only the selected tunnel can start at the next boot.
+	if msg := tunnelDisconnect(other); msg != "" {
+		return msg
 	}
 	m, err := mgr.Connect()
 	if err != nil {
@@ -86,7 +100,7 @@ func tunnelConnect() string {
 
 	// Remove a legacy-named tunnel service left by older installs so two
 	// services never fight over the same adapter.
-	if legacy, err := m.OpenService(legacyTunnelSvcName); err == nil {
+	if legacy, err := m.OpenService(legacyPrefix + tunnelName); err == nil {
 		_, _ = legacy.Control(svc.Stop)
 		for i := 0; i < 40; i++ {
 			st, err := legacy.Query()
@@ -99,7 +113,7 @@ func tunnelConnect() string {
 		legacy.Close()
 	}
 
-	if s, err := m.OpenService(tunnelSvcName); err == nil {
+	if s, err := m.OpenService(tunnelPrefix + tunnelName); err == nil {
 		defer s.Close()
 		if st, err := s.Query(); err == nil && st.State == svc.Running {
 			return ""
@@ -128,14 +142,14 @@ func tunnelConnect() string {
 	// process token for the per-service NT SERVICE SID and exits with
 	// ERROR_NO_SUCH_GROUP (1319, "The specified group does not exist") when the
 	// SCM didn't add one. Mirrors upstream manager/install.go InstallTunnel.
-	s, err := m.CreateService(tunnelSvcName, exe, mgr.Config{
+	s, err := m.CreateService(tunnelPrefix+tunnelName, exe, mgr.Config{
 		ServiceType:  windows.SERVICE_WIN32_OWN_PROCESS,
 		StartType:    mgr.StartAutomatic,
 		ErrorControl: mgr.ErrorNormal,
 		DisplayName:  "Hetri VPN Tunnel: " + tunnelName,
 		Dependencies: []string{"Nsi", "TcpIp"},
 		SidType:      windows.SERVICE_SID_TYPE_UNRESTRICTED,
-	}, "/tunnelservice", machineConfPath())
+	}, "/tunnelservice", machineConfPath(tunnelName))
 	if err != nil {
 		return err.Error()
 	}
@@ -146,15 +160,18 @@ func tunnelConnect() string {
 	return ""
 }
 
-func tunnelDisconnect() string {
+func tunnelDisconnect(tunnelName string) string {
 	m, err := mgr.Connect()
 	if err != nil {
 		return err.Error()
 	}
 	defer m.Disconnect()
-	s, err := m.OpenService(tunnelSvcName)
+	s, err := m.OpenService(tunnelPrefix + tunnelName)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return ""
+	}
 	if err != nil {
-		return "" // nothing to disconnect
+		return err.Error()
 	}
 	defer s.Close()
 	_, _ = s.Control(svc.Stop)
@@ -171,35 +188,41 @@ func tunnelDisconnect() string {
 	return ""
 }
 
-func tunnelSetMode(mode string) string {
+func tunnelSetMode(tunnelName, mode string) string {
+	if tunnelName == amsTunnel {
+		return "Amsterdam uses the provisioned full-tunnel profile."
+	}
+	if mode != "full" && mode != "split" {
+		return "Unknown routing mode"
+	}
 	target := fullCIDR
 	if mode == "split" {
 		target = splitCIDR
 	}
-	data, err := os.ReadFile(machineConfPath())
+	data, err := os.ReadFile(machineConfPath(tunnelName))
 	if err != nil {
 		return "Config not found"
 	}
 	re := regexp.MustCompile(`(?m)^AllowedIPs\s*=.*$`)
 	updated := re.ReplaceAllString(string(data), "AllowedIPs = "+target)
-	if err := os.WriteFile(machineConfPath(), []byte(updated), 0o600); err != nil {
+	if err := os.WriteFile(machineConfPath(tunnelName), []byte(updated), 0o600); err != nil {
 		return "Could not write config: " + err.Error()
 	}
-	if tunnelIsUp() {
-		if msg := tunnelDisconnect(); msg != "" {
+	if tunnelIsUp(tunnelName) {
+		if msg := tunnelDisconnect(tunnelName); msg != "" {
 			return msg
 		}
-		if msg := tunnelConnect(); msg != "" {
+		if msg := tunnelConnect(tunnelName); msg != "" {
 			return msg
 		}
 	}
 	return ""
 }
 
-func tunnelStatus() TunnelStatus {
+func tunnelStatus(tunnelName string) TunnelStatus {
 	s := TunnelStatus{Tunnel: tunnelName, HandshakeAge: -1, Mode: "full"}
 
-	if data, err := os.ReadFile(machineConfPath()); err == nil {
+	if data, err := os.ReadFile(machineConfPath(tunnelName)); err == nil {
 		s.HasConfig = true
 		conf := string(data)
 		if strings.Contains(conf, "AllowedIPs = "+splitCIDR) {

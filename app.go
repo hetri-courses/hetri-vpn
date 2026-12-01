@@ -44,9 +44,19 @@ func (a *App) Connect() string {
 	}
 	if isElevated() {
 		defer a.invalidateIP()
-		return tunnelConnect()
+		return dispatch(pipeRequest{Cmd: "connect"}).Error
 	}
 	return "Background service is not running. Enable it below."
+}
+
+func (a *App) SelectServer(server string) string {
+	if reply, err := pipeCall("select", server); err == nil {
+		return reply.Error
+	}
+	if isElevated() {
+		return dispatch(pipeRequest{Cmd: "select", Arg: server}).Error
+	}
+	return "Background service is not running."
 }
 
 func (a *App) Disconnect() string {
@@ -56,7 +66,7 @@ func (a *App) Disconnect() string {
 	}
 	if isElevated() {
 		defer a.invalidateIP()
-		return tunnelDisconnect()
+		return dispatch(pipeRequest{Cmd: "disconnect"}).Error
 	}
 	return "Background service is not running. Enable it below."
 }
@@ -68,7 +78,7 @@ func (a *App) SetMode(mode string) string {
 	}
 	if isElevated() {
 		defer a.invalidateIP()
-		return tunnelSetMode(mode)
+		return dispatch(pipeRequest{Cmd: "setmode", Arg: mode}).Error
 	}
 	return "Background service is not running. Enable it below."
 }
@@ -78,7 +88,7 @@ func (a *App) GetStatus() TunnelStatus {
 	if reply, err := pipeCall("status", ""); err == nil && reply.Status != nil {
 		s = *reply.Status
 	} else {
-		s = tunnelStatus()
+		s = *dispatch(pipeRequest{Cmd: "status"}).Status
 		s.ServiceInstalled = false
 		if isElevated() {
 			// Direct mode works while elevated; report it as available.

@@ -156,3 +156,7 @@ body {
   transition: transform 0.25s ease;
 }
 .toast.show { transform: translateX(-50%) translateY(0); }
+
+.server { color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.server:disabled, .mode-btn:disabled { cursor: default; }
+.server-name, .server-sub { display: block; }

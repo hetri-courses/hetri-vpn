@@ -3,7 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -121,8 +121,10 @@ func installService() error {
 func uninstallService() error {
 	// Take the tunnel down first so no orphaned WireGuardTunnel$ service
 	// keeps routing traffic after the app is gone.
-	if tunnelIsUp() {
-		_ = tunnelDisconnect()
+	for _, name := range []string{usTunnel, amsTunnel} {
+		if msg := tunnelDisconnect(name); msg != "" {
+			return errors.New(msg)
+		}
 	}
 	m, err := mgr.Connect()
 	if err != nil {
@@ -141,7 +143,7 @@ func uninstallService() error {
 // seedMachineConfig copies the user's existing tunnel config into the
 // service-owned ProgramData location on first install.
 func seedMachineConfig() error {
-	if _, err := os.Stat(machineConfPath()); err == nil {
+	if _, err := os.Stat(machineConfPath(usTunnel)); err == nil {
 		return nil
 	}
 	if err := os.MkdirAll(machineConfDir(), 0o700); err != nil {
@@ -150,15 +152,15 @@ func seedMachineConfig() error {
 	home, _ := os.UserHomeDir()
 	appData := os.Getenv("APPDATA")
 	candidates := []string{
-		filepath.Join(appData, "HetriVPN", tunnelName+".conf"),
-		filepath.Join(home, "wireguard", tunnelName+".conf"),
+		filepath.Join(appData, "HetriVPN", usTunnel+".conf"),
+		filepath.Join(home, "wireguard", usTunnel+".conf"),
 	}
 	for _, c := range candidates {
 		if data, err := os.ReadFile(c); err == nil {
-			return os.WriteFile(machineConfPath(), data, 0o600)
+			return os.WriteFile(machineConfPath(usTunnel), data, 0o600)
 		}
 	}
-	return fmt.Errorf("no existing %s.conf found to adopt", tunnelName)
+	return nil // Profiles may be provisioned after installation.
 }
 
 func copyFileErr(err error) string {

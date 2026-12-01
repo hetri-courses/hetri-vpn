@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"net"
+	"sync"
 
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows/svc"
@@ -80,23 +81,49 @@ func handleConn(conn net.Conn) {
 		return
 	}
 
+	reply := dispatch(req)
+	out, _ := json.Marshal(reply)
+	out = append(out, '\n')
+	_, _ = conn.Write(out)
+}
+
+var selectionMu sync.Mutex
+var selectedTunnel string
+
+func dispatch(req pipeRequest) pipeReply {
+	selectionMu.Lock()
+	defer selectionMu.Unlock()
+	if selectedTunnel == "" {
+		selectedTunnel = usTunnel
+		if tunnelIsUp(amsTunnel) || tunnelStatus(amsTunnel).Connected {
+			selectedTunnel = amsTunnel
+		}
+	}
 	var reply pipeReply
 	switch req.Cmd {
 	case "status":
-		s := tunnelStatus()
+		s := tunnelStatus(selectedTunnel)
 		s.ServiceInstalled = true
 		reply.Status = &s
+	case "select":
+		if req.Arg != usTunnel && req.Arg != amsTunnel {
+			reply.Error = "Unknown server"
+		} else if req.Arg != selectedTunnel {
+			if tunnelIsUp(selectedTunnel) || tunnelStatus(selectedTunnel).Connected {
+				reply.Error = "Disconnect before changing servers."
+			} else {
+				selectedTunnel = req.Arg
+			}
+		}
 	case "connect":
-		reply.Error = tunnelConnect()
+		reply.Error = tunnelConnect(selectedTunnel)
 	case "disconnect":
-		reply.Error = tunnelDisconnect()
+		reply.Error = tunnelDisconnect(selectedTunnel)
 	case "setmode":
-		reply.Error = tunnelSetMode(req.Arg)
+		reply.Error = tunnelSetMode(selectedTunnel, req.Arg)
 	default:
 		reply.Error = "unknown command"
 	}
 
-	out, _ := json.Marshal(reply)
-	out = append(out, '\n')
-	_, _ = conn.Write(out)
+	return reply
 }

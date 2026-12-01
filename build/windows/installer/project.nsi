@@ -93,6 +93,8 @@ Section
     # Upgrades: stop the manager service and close a running UI so the exe
     # in Program Files is not locked while we overwrite it. The service is
     # re-registered and restarted by /install-service below.
+    nsExec::ExecToLog 'sc stop HetriVPNTunnel$$paw-us'
+    nsExec::ExecToLog 'sc stop HetriVPNTunnel$$paw-ams'
     nsExec::ExecToLog 'sc stop HetriVPNManager'
     nsExec::ExecToLog 'taskkill /f /im ${PRODUCT_EXECUTABLE}'
     Sleep 800
@@ -115,7 +117,10 @@ Section
 
     # Register the auto-start manager service inside this elevated install,
     # so first launch (and every launch) is promptless — WireGuard-style.
-    ExecWait '"$INSTDIR\${PRODUCT_EXECUTABLE}" /install-service'
+    ExecWait '"$INSTDIR\${PRODUCT_EXECUTABLE}" /install-service' $0
+    ${If} $0 != 0
+        Abort "Could not install the Hetri VPN Manager service (exit $0)."
+    ${EndIf}
 
     !insertmacro wails.writeUninstaller
 SectionEnd
